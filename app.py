@@ -5,6 +5,9 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
+import ai
+from pdf_utils import extract_pdf_text
+
 # ---------------------------------------------------------------------------
 # Constants — the Four-Gate Revision Engine
 # ---------------------------------------------------------------------------
@@ -43,6 +46,15 @@ def fmt_date(iso_str):
         return "—"
     d = date.fromisoformat(iso_str)
     return d.strftime("%b %-d") if hasattr(d, "strftime") else str(d)
+
+def get_api_key():
+    """API key priority: user-entered in this session, then Streamlit secrets."""
+    if st.session_state.get("openai_api_key"):
+        return st.session_state["openai_api_key"]
+    try:
+        return st.secrets.get("OPENAI_API_KEY", "")
+    except Exception:
+        return ""
 
 # ---------------------------------------------------------------------------
 # Database layer
@@ -128,9 +140,11 @@ def bump_streak():
 
 def add_subject(name, exam_date):
     conn = get_connection()
+    new_id = str(uuid.uuid4())[:8]
     conn.execute("INSERT INTO subjects (id, name, exam_date) VALUES (?, ?, ?)",
-                 (str(uuid.uuid4())[:8], name, exam_date or None))
+                 (new_id, name, exam_date or None))
     conn.commit()
+    return new_id
 
 def remove_subject(subject_id):
     conn = get_connection()
@@ -357,6 +371,10 @@ def page_planner(topics, subjects_by_id):
         st.info("Nothing due today. Check the calendar for what's coming up.")
         return
 
+    api_key = get_api_key()
+    if "active_quiz" not in st.session_state:
+        st.session_state.active_quiz = {}
+
     for t in items:
         subj = subjects_by_id.get(t["subject_id"], {})
         overdue_days = max(0, days_between(t["due_date"], today))
@@ -368,19 +386,59 @@ def page_planner(topics, subjects_by_id):
                 meta += f' · <span class="fg-overdue">{overdue_days}d overdue</span>'
             top[1].markdown(f"**{t['name']}**  \n<span style='font-size:12px;opacity:0.7'>{meta}</span>", unsafe_allow_html=True)
 
+            quiz_state = st.session_state.active_quiz.get(t["id"])
+
             with top[2]:
                 if t["status"] == "new":
                     if st.button("Mark learned", key=f"learn_{t['id']}", type="primary", use_container_width=True):
                         mark_learned(t["id"])
                         st.rerun()
-                else:
-                    score_key = f"score_{t['id']}"
-                    sc1, sc2 = st.columns([0.6, 0.4])
+                elif not quiz_state:
+                    sc1, sc2, sc3 = st.columns([0.4, 0.3, 0.3])
                     score = sc1.number_input("Quiz score %", min_value=0, max_value=100, value=70,
-                                              key=score_key, label_visibility="collapsed")
+                                              key=f"score_{t['id']}", label_visibility="collapsed")
                     if sc2.button("Submit", key=f"submit_{t['id']}", type="primary", use_container_width=True):
                         submit_quiz(t["id"], t["status"], int(score))
                         st.rerun()
+                    if sc3.button("AI quiz", key=f"aiquiz_{t['id']}", use_container_width=True, disabled=not api_key,
+                                  help=None if api_key else "Add an OpenAI API key in the sidebar first"):
+                        with st.spinner("Writing questions…"):
+                            try:
+                                questions = ai.generate_quiz(api_key, t["name"], subj.get("name", ""))
+                                st.session_state.active_quiz[t["id"]] = {"questions": questions, "answers": {}}
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Couldn't generate a quiz: {e}")
+
+            if quiz_state:
+                st.markdown("---")
+                for qi, q in enumerate(quiz_state["questions"]):
+                    st.markdown(f"**{qi + 1}. {q['question']}**")
+                    choice = st.radio(
+                        f"q{qi}", options=list(range(len(q["options"]))),
+                        format_func=lambda oi, opts=q["options"]: opts[oi],
+                        key=f"quiz_{t['id']}_{qi}", label_visibility="collapsed",
+                        index=None,
+                    )
+                    quiz_state["answers"][qi] = choice
+
+                qc1, qc2 = st.columns(2)
+                answered = sum(1 for v in quiz_state["answers"].values() if v is not None)
+                if qc1.button(f"Grade quiz ({answered}/{len(quiz_state['questions'])} answered)",
+                               key=f"grade_{t['id']}", type="primary", use_container_width=True,
+                               disabled=answered < len(quiz_state["questions"])):
+                    correct = sum(
+                        1 for qi, q in enumerate(quiz_state["questions"])
+                        if quiz_state["answers"].get(qi) == q["correct_index"]
+                    )
+                    score = round(100 * correct / len(quiz_state["questions"]))
+                    submit_quiz(t["id"], t["status"], score)
+                    del st.session_state.active_quiz[t["id"]]
+                    st.success(f"Scored {score}% ({correct}/{len(quiz_state['questions'])} correct).")
+                    st.rerun()
+                if qc2.button("Cancel quiz", key=f"cancelquiz_{t['id']}", use_container_width=True):
+                    del st.session_state.active_quiz[t["id"]]
+                    st.rerun()
 
     st.markdown(
         '<div class="fg-hint">Scoring under 70% resets a topic straight back to the Day 2 gate — '
@@ -526,6 +584,102 @@ def page_subjects(subjects, topics, subjects_by_id):
             st.session_state.confirm_reset = False
             st.rerun()
 
+def page_syllabus_ai():
+    st.markdown("#### Upload a syllabus")
+    st.caption("Upload a syllabus PDF and the AI will break it into units and topics you can add to your plan.")
+
+    api_key = get_api_key()
+    if not api_key:
+        st.warning("Add an OpenAI API key in the sidebar under **AI settings** to use this.")
+
+    uploaded = st.file_uploader("Syllabus PDF", type=["pdf"], label_visibility="collapsed")
+
+    if uploaded is not None:
+        cache_key = f"{uploaded.name}_{uploaded.size}"
+        if st.session_state.get("syllabus_cache_key") != cache_key:
+            try:
+                text = extract_pdf_text(uploaded)
+            except Exception as e:
+                st.error(f"Couldn't read that PDF: {e}")
+                text = ""
+            st.session_state["syllabus_cache_key"] = cache_key
+            st.session_state["syllabus_text"] = text
+            st.session_state.pop("extracted_syllabus", None)
+
+        text = st.session_state.get("syllabus_text", "")
+        if text:
+            with st.expander(f"Extracted text preview ({len(text)} characters)"):
+                st.text_area("Preview", value=text[:3000], height=200, disabled=True, label_visibility="collapsed")
+
+            if st.button("Extract topics with AI", type="primary", disabled=not api_key):
+                with st.spinner("Reading the syllabus and structuring topics…"):
+                    try:
+                        structure = ai.extract_syllabus_structure(api_key, text)
+                        st.session_state["extracted_syllabus"] = structure
+                    except Exception as e:
+                        st.error(f"Extraction failed: {e}")
+        else:
+            st.error("No readable text found in that PDF. It may be a scanned image without OCR.")
+
+    structure = st.session_state.get("extracted_syllabus")
+    if structure:
+        st.markdown("#### Review before adding")
+        st.caption("Uncheck anything you don't want, adjust weight, then add it to your plan.")
+
+        subj_name = st.text_input("Subject name", value=structure["subject_name"])
+        exam_date = st.date_input("Exam date (optional)", value=None)
+
+        if "syllabus_selection" not in st.session_state:
+            sel = {}
+            for ui, u in enumerate(structure["units"]):
+                for ti, t in enumerate(u["topics"]):
+                    sel[(ui, ti)] = True
+            st.session_state["syllabus_selection"] = sel
+
+        total_selected = 0
+        for ui, u in enumerate(structure["units"]):
+            with st.container(border=True):
+                st.markdown(f"**{u['unit_name']}**")
+                for ti, t in enumerate(u["topics"]):
+                    key = (ui, ti)
+                    cols = st.columns([0.08, 0.62, 0.3])
+                    checked = cols[0].checkbox("", value=st.session_state["syllabus_selection"].get(key, True),
+                                                key=f"chk_{ui}_{ti}", label_visibility="collapsed")
+                    st.session_state["syllabus_selection"][key] = checked
+                    cols[1].write(t["name"])
+                    new_w = cols[2].selectbox("Weight", options=[1, 2, 3], format_func=lambda w: WEIGHT_LABEL[w],
+                                               index=t["weightage"] - 1, key=f"w_{ui}_{ti}", label_visibility="collapsed")
+                    t["weightage"] = new_w
+                    if checked:
+                        total_selected += 1
+
+        st.markdown(f"**{total_selected} topic(s) selected**")
+
+        c1, c2 = st.columns(2)
+        if c1.button("Add selected topics to my subjects", type="primary", use_container_width=True, disabled=total_selected == 0):
+            if not subj_name.strip():
+                st.error("Give the subject a name first.")
+            else:
+                target_id = add_subject(subj_name.strip(), exam_date.isoformat() if exam_date else None)
+                added = 0
+                for ui, u in enumerate(structure["units"]):
+                    for ti, t in enumerate(u["topics"]):
+                        if st.session_state["syllabus_selection"].get((ui, ti), True):
+                            add_topic(target_id, t["name"], t["weightage"])
+                            added += 1
+                st.session_state.pop("extracted_syllabus", None)
+                st.session_state.pop("syllabus_selection", None)
+                st.session_state.pop("syllabus_text", None)
+                st.session_state.pop("syllabus_cache_key", None)
+                st.success(f"Added {added} topics under {subj_name.strip()}.")
+                st.rerun()
+
+        if c2.button("Discard", use_container_width=True):
+            st.session_state.pop("extracted_syllabus", None)
+            st.session_state.pop("syllabus_selection", None)
+            st.rerun()
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -538,17 +692,29 @@ def main():
     with st.sidebar:
         st.markdown("### FourGate AI")
         st.caption("Learn → Day 2 → Day 7 → Day 30 → Archive")
-        page = st.radio("Navigate", ["Dashboard", "Planner", "Calendar", "Subjects"], label_visibility="collapsed")
+        page = st.radio("Navigate", ["Dashboard", "Planner", "Calendar", "Syllabus AI", "Subjects"], label_visibility="collapsed")
         st.divider()
         streak = get_streak()
         st.metric("Current streak", f"{streak['count']} day" + ("s" if streak["count"] != 1 else ""))
+        st.divider()
+        with st.expander("AI settings"):
+            st.caption("Needed for syllabus extraction and AI-generated quizzes.")
+            key_input = st.text_input("OpenAI API key", type="password",
+                                       value=st.session_state.get("openai_api_key", ""))
+            st.session_state["openai_api_key"] = key_input
+            if get_api_key():
+                st.caption("Key set for this session.")
+            else:
+                st.caption("No key set — those features are disabled until you add one.")
 
     subjects = get_subjects()
     topics = get_topics()
     subjects_by_id = {s["id"]: s for s in subjects}
 
-    if not subjects and not topics:
-        st.info("Your semester is empty. Add a subject in **Subjects**, or load sample data to try the Four-Gate engine.")
+    empty_state = not subjects and not topics
+    if empty_state and page not in ("Subjects", "Syllabus AI"):
+        st.info("Your semester is empty. Add a subject in **Subjects**, upload a syllabus in **Syllabus AI**, "
+                "or load sample data to try the Four-Gate engine.")
         if st.button("Load sample data"):
             load_sample()
             st.rerun()
@@ -560,6 +726,8 @@ def main():
         page_planner(topics, subjects_by_id)
     elif page == "Calendar":
         page_calendar(topics)
+    elif page == "Syllabus AI":
+        page_syllabus_ai()
     elif page == "Subjects":
         page_subjects(subjects, topics, subjects_by_id)
 
